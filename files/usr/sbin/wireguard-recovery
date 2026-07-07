@@ -1,0 +1,357 @@
+#!/bin/sh
+
+# Keep WireGuard healthy across independently managed uplink changes.
+# All interface names and timings come from /etc/config/wireguard-recovery.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+. /lib/functions.sh
+
+TAG=wireguard-recovery
+MODE=daemon
+UPLINKS=
+WATCHDOG=
+LAST_UPLINK_SIGNATURE=
+UPLINK_STATE=unknown
+PENDING_RENEW=0
+
+log() {
+	logger -t "$TAG" -- "$*"
+}
+
+valid_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+valid_uci_name() {
+	case "$1" in
+		''|*[!A-Za-z0-9_]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+config_error() {
+	log "configuration error: $*"
+	CONFIG_VALID=0
+}
+
+add_uplink() {
+	local uplink="$1"
+
+	if ! valid_uci_name "$uplink"; then
+		config_error "invalid uplink name '$uplink'"
+		return
+	fi
+	case " $UPLINKS " in
+		*" $uplink "*)
+			config_error "duplicate uplink '$uplink'"
+			return
+			;;
+	esac
+	if [ "$(uci -q get "network.$uplink")" != interface ]; then
+		config_error "uplink '$uplink' is not a named network interface"
+		return
+	fi
+	UPLINKS="${UPLINKS}${UPLINKS:+ }$uplink"
+}
+
+check_commands() {
+	local command
+
+	for command in uci ubus jsonfilter wg ip logger awk grep head tr cut date sleep; do
+		command -v "$command" >/dev/null 2>&1 || \
+			config_error "required command '$command' is missing"
+	done
+	[ -x /sbin/ifstatus ] || config_error "required command '/sbin/ifstatus' is missing"
+	[ -x /sbin/ifup ] || config_error "required command '/sbin/ifup' is missing"
+	[ -x /sbin/ifdown ] || config_error "required command '/sbin/ifdown' is missing"
+
+	[ -x "$WATCHDOG" ] || config_error "WireGuard watchdog is not executable: $WATCHDOG"
+}
+
+load_config() {
+	local value
+
+	CONFIG_VALID=1
+	UPLINKS=
+	config_load wireguard-recovery
+	config_get_bool ENABLED main enabled 1
+	config_get TARGET main interface
+	config_get POLL_INTERVAL main poll_interval 15
+	config_get STALE_HANDSHAKE main stale_handshake 180
+	config_get RECOVERY_COOLDOWN main recovery_cooldown 300
+	config_get WATCHDOG main watchdog /usr/bin/wireguard_watchdog
+
+	valid_uci_name "$TARGET" || config_error "invalid or missing target interface"
+	for value in "$POLL_INTERVAL" "$STALE_HANDSHAKE" "$RECOVERY_COOLDOWN"; do
+		valid_uint "$value" || config_error "timings must be unsigned integers"
+	done
+	[ "$POLL_INTERVAL" -gt 0 ] 2>/dev/null || config_error "poll_interval must be greater than zero"
+	[ "$STALE_HANDSHAKE" -gt 0 ] 2>/dev/null || config_error "stale_handshake must be greater than zero"
+	[ "$RECOVERY_COOLDOWN" -gt 0 ] 2>/dev/null || config_error "recovery_cooldown must be greater than zero"
+
+	if valid_uci_name "$TARGET"; then
+		[ "$(uci -q get "network.$TARGET")" = interface ] || \
+			config_error "target '$TARGET' is not a named network interface"
+		[ "$(uci -q get "network.$TARGET.proto")" = wireguard ] || \
+			config_error "target '$TARGET' does not use proto wireguard"
+	fi
+
+	config_list_foreach main uplink add_uplink
+	[ -n "$UPLINKS" ] || config_error "at least one uplink is required"
+	case " $UPLINKS " in
+		*" $TARGET "*) config_error "target '$TARGET' cannot also be an uplink" ;;
+	esac
+
+	check_commands
+	[ "$CONFIG_VALID" -eq 1 ]
+}
+
+uptime_seconds() {
+	cut -d. -f1 /proc/uptime
+}
+
+recovery_ready() {
+	local now last elapsed
+
+	now="$(uptime_seconds)"
+	last="$(cat "$STATE_FILE" 2>/dev/null)"
+	valid_uint "$last" || return 0
+	[ "$now" -ge "$last" ] 2>/dev/null || return 0
+	elapsed=$((now - last))
+	[ "$elapsed" -ge "$RECOVERY_COOLDOWN" ]
+}
+
+mark_recovery() {
+	uptime_seconds > "$STATE_FILE"
+}
+
+find_usable_uplink() {
+	local uplink status up device route4 route6 address4 address6 dns_servers
+
+	ACTIVE_UPLINK=
+	ACTIVE_UPLINK_SIGNATURE=
+	for uplink in $UPLINKS; do
+		status="$(/sbin/ifstatus "$uplink" 2>/dev/null)" || continue
+		up="$(printf '%s\n' "$status" | jsonfilter -e '@.up' 2>/dev/null)"
+		[ "$up" = true ] || continue
+		device="$(printf '%s\n' "$status" | jsonfilter -e '@.l3_device' 2>/dev/null)"
+		[ -n "$device" ] || continue
+
+		route4="$(ip -4 route show default dev "$device" 2>/dev/null | head -n 1)"
+		route6="$(ip -6 route show default dev "$device" 2>/dev/null | head -n 1)"
+		[ -n "$route4$route6" ] || continue
+
+		address4="$(printf '%s\n' "$status" | \
+			jsonfilter -e '@["ipv4-address"][*].address' 2>/dev/null | tr '\n' ',')"
+		address6="$(printf '%s\n' "$status" | \
+			jsonfilter -e '@["ipv6-address"][*].address' 2>/dev/null | tr '\n' ',')"
+		dns_servers="$(printf '%s\n' "$status" | \
+			jsonfilter -e '@["dns-server"][*]' 2>/dev/null | tr '\n' ',')"
+		ACTIVE_UPLINK="$uplink"
+		ACTIVE_UPLINK_SIGNATURE="$uplink|$device|$address4|$address6|$route4|$route6|$dns_servers"
+		return 0
+	done
+	return 1
+}
+
+read_target_state() {
+	local status up
+
+	TARGET_UP=0
+	TARGET_DEVICE=
+	status="$(/sbin/ifstatus "$TARGET" 2>/dev/null)" || return 0
+	up="$(printf '%s\n' "$status" | jsonfilter -e '@.up' 2>/dev/null)"
+	[ "$up" = true ] || return 0
+	TARGET_DEVICE="$(printf '%s\n' "$status" | jsonfilter -e '@.l3_device' 2>/dev/null)"
+	[ -n "$TARGET_DEVICE" ] || return 0
+	wg show "$TARGET_DEVICE" >/dev/null 2>&1 || return 0
+	TARGET_UP=1
+}
+
+start_target() {
+	mark_recovery
+	log "starting target $TARGET through uplink $ACTIVE_UPLINK"
+	if /sbin/ifup "$TARGET" >/dev/null 2>&1; then
+		PENDING_RENEW=0
+		return 0
+	fi
+	log "failed to start target $TARGET"
+	return 1
+}
+
+renew_target() {
+	local reason="$1" object="network.interface.$TARGET"
+
+	mark_recovery
+	log "renewing target $TARGET after $reason"
+	if ubus call "$object" renew '{}' >/dev/null 2>&1; then
+		return 0
+	fi
+
+	log "renew is unavailable for $TARGET; restarting it"
+	/sbin/ifdown "$TARGET" >/dev/null 2>&1 || true
+	if /sbin/ifup "$TARGET" >/dev/null 2>&1; then
+		return 0
+	fi
+	log "failed to restart target $TARGET"
+	return 1
+}
+
+is_hostname() {
+	local host="$1"
+
+	[ -n "$host" ] || return 1
+	case "$host" in
+		*:*) return 1 ;;
+	esac
+	printf '%s\n' "$host" | grep -Eq '^[0-9]+(\.[0-9]+){3}$' && return 1
+	return 0
+}
+
+inspect_peer() {
+	local section="$1" disabled public_key endpoint_host keepalive handshake age
+
+	config_get_bool disabled "$section" disabled 0
+	[ "$disabled" -eq 0 ] || return
+	config_get public_key "$section" public_key
+	config_get endpoint_host "$section" endpoint_host
+	[ -n "$public_key" ] && [ -n "$endpoint_host" ] || return
+
+	keepalive="$(printf '%s\n' "$KEEPALIVES" | \
+		awk -v key="$public_key" '$1 == key { print $2; exit }')"
+	valid_uint "$keepalive" || return
+	[ "$keepalive" -gt 0 ] 2>/dev/null || return
+	MONITORED_PEERS=$((MONITORED_PEERS + 1))
+
+	handshake="$(printf '%s\n' "$HANDSHAKES" | \
+		awk -v key="$public_key" '$1 == key { print $2; exit }')"
+	valid_uint "$handshake" || handshake=0
+	if [ "$handshake" -eq 0 ] 2>/dev/null; then
+		age="$STALE_HANDSHAKE"
+	elif [ "$NOW_EPOCH" -ge "$handshake" ] 2>/dev/null; then
+		age=$((NOW_EPOCH - handshake))
+	else
+		age=0
+	fi
+	[ "$age" -ge "$STALE_HANDSHAKE" ] 2>/dev/null || return
+
+	STALE_PEERS=$((STALE_PEERS + 1))
+	if is_hostname "$endpoint_host"; then
+		STALE_FQDN_PEERS=$((STALE_FQDN_PEERS + 1))
+	else
+		STALE_LITERAL_PEERS=$((STALE_LITERAL_PEERS + 1))
+	fi
+}
+
+read_peer_health() {
+	MONITORED_PEERS=0
+	STALE_PEERS=0
+	STALE_FQDN_PEERS=0
+	STALE_LITERAL_PEERS=0
+	NOW_EPOCH="$(date +%s)"
+	HANDSHAKES="$(wg show "$TARGET_DEVICE" latest-handshakes 2>/dev/null)"
+	KEEPALIVES="$(wg show "$TARGET_DEVICE" persistent-keepalive 2>/dev/null)"
+	config_load network
+	config_foreach inspect_peer "wireguard_$TARGET"
+}
+
+recover_stale_peers() {
+	local watchdog_ok=1
+
+	mark_recovery
+	if [ "$STALE_FQDN_PEERS" -gt 0 ]; then
+		log "$STALE_FQDN_PEERS stale hostname peer(s) on $TARGET; running wireguard_watchdog"
+		if ! "$WATCHDOG" >/dev/null 2>&1; then
+			log "wireguard_watchdog failed"
+			watchdog_ok=0
+		fi
+	fi
+
+	if [ "$STALE_LITERAL_PEERS" -gt 0 ] || [ "$watchdog_ok" -eq 0 ]; then
+		log "renewing $TARGET for stale peer recovery"
+		if ubus call "network.interface.$TARGET" renew '{}' >/dev/null 2>&1; then
+			return 0
+		fi
+		log "stale-peer renew is unavailable; restarting $TARGET"
+		/sbin/ifdown "$TARGET" >/dev/null 2>&1 || true
+		/sbin/ifup "$TARGET" >/dev/null 2>&1 || {
+			log "failed to restart $TARGET during stale-peer recovery"
+			return 1
+		}
+	fi
+	return 0
+}
+
+evaluate() {
+	if ! find_usable_uplink; then
+		if [ "$UPLINK_STATE" != down ]; then
+			log "no configured uplink is up with a default route"
+		fi
+		UPLINK_STATE=down
+		LAST_UPLINK_SIGNATURE=
+		PENDING_RENEW=1
+		return 0
+	fi
+
+	if [ "$UPLINK_STATE" != up ]; then
+		log "usable uplink is $ACTIVE_UPLINK"
+	fi
+	UPLINK_STATE=up
+	if [ "$ACTIVE_UPLINK_SIGNATURE" != "$LAST_UPLINK_SIGNATURE" ]; then
+		log "uplink route signature changed to $ACTIVE_UPLINK"
+		LAST_UPLINK_SIGNATURE="$ACTIVE_UPLINK_SIGNATURE"
+		PENDING_RENEW=1
+	fi
+
+	read_target_state
+	if [ "$TARGET_UP" -ne 1 ]; then
+		recovery_ready && start_target
+		return 0
+	fi
+
+	if [ "$PENDING_RENEW" -eq 1 ]; then
+		if recovery_ready && renew_target "uplink change"; then
+			PENDING_RENEW=0
+		fi
+		return 0
+	fi
+
+	read_peer_health
+	if [ "$STALE_PEERS" -gt 0 ]; then
+		recovery_ready && recover_stale_peers
+	fi
+}
+
+usage() {
+	printf 'Usage: %s [--check]\n' "$0"
+}
+
+case "${1:-}" in
+	'') ;;
+	--check) MODE=check ;;
+	*) usage >&2; exit 2 ;;
+esac
+
+if ! load_config; then
+	[ "$MODE" = check ] && printf '%s\n' 'wireguard-recovery configuration is invalid' >&2
+	exit 1
+fi
+
+if [ "$MODE" = check ]; then
+	printf '%s\n' 'wireguard-recovery configuration is valid'
+	exit 0
+fi
+
+[ "$ENABLED" -eq 1 ] || exit 0
+STATE_FILE="/tmp/wireguard-recovery.$TARGET.last"
+trap 'exit 0' INT TERM
+log "monitoring $TARGET; uplinks: $UPLINKS; poll=${POLL_INTERVAL}s stale=${STALE_HANDSHAKE}s cooldown=${RECOVERY_COOLDOWN}s"
+
+while :; do
+	evaluate
+	sleep "$POLL_INTERVAL"
+done
